@@ -34,8 +34,19 @@ function App() {
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [isLoading, setIsLoading] = useState(false)
 
+  // Image and camera states
+  const [selectedImage, setSelectedImage] = useState<File | null>(null)
+  const [previewUrl, setPreviewUrl] = useState('')
+  const [isImageLoading, setIsImageLoading] = useState(false)
+  const [showCamera, setShowCamera] = useState(false)
+  const [cameraError, setCameraError] = useState('')
+  const [showAttachmentMenu, setShowAttachmentMenu] = useState(false)
+
   const inputRef = useRef<HTMLInputElement>(null)
   const messageEndRef = useRef<HTMLDivElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const cameraStreamRef = useRef<MediaStream | null>(null)
 
   const activeConversation = useMemo(
     () => conversations.find(c => c.id === activeId) ?? null,
@@ -48,7 +59,28 @@ function App() {
 
   useEffect(() => {
     messageEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [activeConversation?.messages, isLoading])
+  }, [activeConversation?.messages, isLoading, isImageLoading])
+
+  useEffect(() => {
+    if (showCamera && videoRef.current && cameraStreamRef.current) {
+      videoRef.current.srcObject = cameraStreamRef.current
+      void videoRef.current.play().catch(() => {
+        setCameraError('Unable to start camera preview.')
+      })
+    }
+  }, [showCamera])
+
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl)
+    }
+  }, [previewUrl])
+
+  useEffect(() => {
+    return () => {
+      cameraStreamRef.current?.getTracks().forEach(track => track.stop())
+    }
+  }, [])
 
   const createNewChat = () => {
     const conversation: Conversation = {
@@ -62,11 +94,200 @@ function App() {
     setInput('')
     setEditingId(null)
     setShowHistory(false)
+    setShowAttachmentMenu(false)
+  }
+
+  const stopCamera = () => {
+    cameraStreamRef.current?.getTracks().forEach(track => track.stop())
+    cameraStreamRef.current = null
+    setShowCamera(false)
+  }
+
+  const startCamera = async () => {
+    setCameraError('')
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Camera is not supported or this page is not using HTTPS.')
+      return
+    }
+
+    try {
+      stopCamera()
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+        audio: false
+      })
+
+      cameraStreamRef.current = stream
+      setShowCamera(true)
+    } catch {
+      setCameraError(
+        'Camera permission was denied or the camera is unavailable. Please check browser permissions.'
+      )
+    }
+  }
+
+  const validateImage = (file: File) => {
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp']
+
+    if (!allowedTypes.includes(file.type)) {
+      setCameraError('Please select a JPG, PNG or WEBP image.')
+      return false
+    }
+
+    if (file.size > 5 * 1024 * 1024) {
+      setCameraError('Image size must be 5 MB or less.')
+      return false
+    }
+
+    setCameraError('')
+    setSelectedImage(file)
+    setPreviewUrl(URL.createObjectURL(file))
+    return true
+  }
+
+  const handleImageSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+
+    if (file) validateImage(file)
+
+    event.target.value = ''
+  }
+
+  const capturePhoto = async () => {
+    const video = videoRef.current
+
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setCameraError('Camera is not ready. Please try again.')
+      return
+    }
+
+    const canvas = document.createElement('canvas')
+    canvas.width = video.videoWidth
+    canvas.height = video.videoHeight
+
+    const context = canvas.getContext('2d')
+
+    if (!context) {
+      setCameraError('Unable to capture the photo.')
+      return
+    }
+
+    context.drawImage(video, 0, 0, canvas.width, canvas.height)
+
+    canvas.toBlob(blob => {
+      if (!blob) {
+        setCameraError('Unable to create the image.')
+        return
+      }
+
+      const file = new File([blob], 'camera-photo.jpg', {
+        type: 'image/jpeg'
+      })
+
+      validateImage(file)
+      stopCamera()
+    }, 'image/jpeg', 0.9)
+  }
+
+  const analyzeImage = async () => {
+    if (!selectedImage || isImageLoading || isLoading) return
+
+    const current = activeConversation
+    const conversationId = current?.id ?? makeId()
+    const previousMessages = current?.messages ?? []
+
+    const userMessage: Message = {
+      id: makeId(),
+      text: 'I uploaded an image for educational skin analysis.',
+      sender: 'user'
+    }
+
+    const conversation: Conversation = {
+      id: conversationId,
+      title:
+        !current || !current.title || current.title === 'New chat'
+          ? 'Image Analysis'
+          : current.title,
+      messages: [...previousMessages, userMessage]
+    }
+
+    setConversations(previous => {
+      const exists = previous.some(c => c.id === conversationId)
+
+      return exists
+        ? previous.map(c => c.id === conversationId ? conversation : c)
+        : [conversation, ...previous]
+    })
+
+    setActiveId(conversationId)
+    setShowHistory(false)
+    setIsImageLoading(true)
+    setCameraError('')
+
+    try {
+      const formData = new FormData()
+      formData.append('file', selectedImage)
+
+      const response = await fetch(`${API_BASE_URL}/analyze-image`, {
+        method: 'POST',
+        body: formData
+      })
+
+      const data = await response.json().catch(() => null)
+
+      if (!response.ok) {
+        throw new Error(
+          data?.detail || `Image analysis failed (${response.status})`
+        )
+      }
+
+      if (!data?.reply) {
+        throw new Error('AI returned an empty image analysis.')
+      }
+
+      const aiMessage: Message = {
+        id: makeId(),
+        text: data.reply,
+        sender: 'ai'
+      }
+
+      setConversations(previous =>
+        previous.map(c =>
+          c.id === conversationId
+            ? { ...c, messages: [...previousMessages, userMessage, aiMessage] }
+            : c
+        )
+      )
+
+      setSelectedImage(null)
+      setPreviewUrl('')
+    } catch (error) {
+      const detail =
+        error instanceof Error ? error.message : 'Connection failed'
+
+      const errorMessage: Message = {
+        id: makeId(),
+        text: `Image analysis error: ${detail}. Please check your connection and backend service.`,
+        sender: 'ai'
+      }
+
+      setConversations(previous =>
+        previous.map(c =>
+          c.id === conversationId
+            ? { ...c, messages: [...previousMessages, userMessage, errorMessage] }
+            : c
+        )
+      )
+    } finally {
+      setIsImageLoading(false)
+    }
   }
 
   const sendMessage = async () => {
     const text = input.trim()
-    if (!text || isLoading) return
+    if (!text || isLoading || isImageLoading) return
 
     const current = activeConversation
     const conversationId = current?.id ?? makeId()
@@ -101,6 +322,7 @@ function App() {
 
     setConversations(previous => {
       const exists = previous.some(c => c.id === conversationId)
+
       return exists
         ? previous.map(c => c.id === conversationId ? conversation : c)
         : [conversation, ...previous]
@@ -110,6 +332,7 @@ function App() {
     setInput('')
     setEditingId(null)
     setShowHistory(false)
+    setShowAttachmentMenu(false)
     setIsLoading(true)
 
     try {
@@ -170,7 +393,7 @@ function App() {
   }
 
   const editMessage = (message: Message) => {
-    if (isLoading) return
+    if (isLoading || isImageLoading) return
     setEditingId(message.id)
     setInput(message.text)
     inputRef.current?.focus()
@@ -200,6 +423,7 @@ function App() {
     <div className="app">
       <nav className="navbar">
         <div className="logo">DermaSense<span> AI</span></div>
+
         <div className="nav-links">
           <button className="nav-btn" onClick={() => openSection('home')}>Home</button>
           <button className="nav-btn" onClick={() => openSection('about')}>About</button>
@@ -213,18 +437,22 @@ function App() {
           <section className="hero">
             <div className="hero-content">
               <span className="tag">SMARTER SKINCARE STARTS HERE</span>
+
               <h1>
                 Understand Your Skin.
                 <br />
                 <span>Care With Confidence.</span>
               </h1>
+
               <p className="description">
                 Explore skin health and skincare with simple,
                 educational guidance from DermaSense AI.
               </p>
+
               <button className="main-btn" onClick={() => openSection('assistant')}>
                 Explore AI Assistant
               </button>
+
               <p className="note">
                 Educational information only — not a medical diagnosis.
               </p>
@@ -242,6 +470,7 @@ function App() {
           <section className="about-section" id="about">
             <span className="tag">ABOUT DERMASENSE</span>
             <h2>Skin knowledge made easier</h2>
+
             <p className="description">
               DermaSense AI is an educational skincare assistant
               designed to make basic skin science and skincare
@@ -252,17 +481,20 @@ function App() {
           <section className="features" id="features">
             <span className="tag">WHAT YOU CAN EXPLORE</span>
             <h2>Features</h2>
+
             <div className="feature-grid">
               <div className="feature">
                 <span>✦</span>
                 <h3>Skin Education</h3>
                 <p>Learn about common skin topics and how skin works.</p>
               </div>
+
               <div className="feature">
                 <span>◈</span>
                 <h3>Skincare Basics</h3>
                 <p>Understand cleansing, moisturising, and sun protection.</p>
               </div>
+
               <div className="feature">
                 <span>⌕</span>
                 <h3>AI Chat Assistant</h3>
@@ -275,6 +507,7 @@ function App() {
         <aside className="right-chat" id="assistant">
           <section className="chat-section">
             <h2>DermaSense AI Assistant</h2>
+
             <p className="chat-intro">
               Ask a question about skin health or skincare basics.
             </p>
@@ -286,6 +519,7 @@ function App() {
               >
                 Old Chats ▾
               </button>
+
               <button className="new-chat-button" onClick={createNewChat}>
                 + New Chat
               </button>
@@ -304,6 +538,7 @@ function App() {
                       }}>
                         {conversation.title || 'New chat'}
                       </button>
+
                       <button
                         aria-label="Delete chat"
                         onClick={() => deleteConversation(conversation.id)}
@@ -338,11 +573,13 @@ function App() {
                       {message.sender === 'ai' && (
                         <div className="ai-label">DermaSense AI</div>
                       )}
+
                       <div className={
                         message.sender === 'ai' ? 'ai-message' : 'user-message-bubble'
                       }>
                         {message.text}
                       </div>
+
                       <div className="message-actions">
                         <button
                           className="message-menu-icon"
@@ -350,11 +587,12 @@ function App() {
                         >
                           {copiedId === message.id ? 'Copied' : 'Copy'}
                         </button>
+
                         {message.sender === 'user' && (
                           <button
                             className="message-menu-icon"
                             onClick={() => editMessage(message)}
-                            disabled={isLoading}
+                            disabled={isLoading || isImageLoading}
                           >
                             Edit
                           </button>
@@ -363,20 +601,139 @@ function App() {
                     </div>
                   ))}
 
-                  {isLoading && (
+                  {(isLoading || isImageLoading) && (
                     <div className="message-item ai-message-item">
                       <div className="ai-label">DermaSense AI</div>
-                      <div className="ai-message">Thinking...</div>
+                      <div className="ai-message">
+                        {isImageLoading ? 'Analyzing your image...' : 'Thinking...'}
+                      </div>
                     </div>
                   )}
+
                   <div ref={messageEndRef} />
                 </div>
               )}
             </div>
 
+            {/* Camera preview */}
+            {showCamera && (
+              <div style={{
+                marginTop: '12px',
+                padding: '12px',
+                border: '1px solid #cbded2',
+                borderRadius: '12px'
+              }}>
+                <p><strong>Camera Preview</strong></p>
+
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  style={{
+                    width: '100%',
+                    maxHeight: '260px',
+                    objectFit: 'cover',
+                    borderRadius: '10px',
+                    background: '#111'
+                  }}
+                />
+
+                <div style={{
+                  display: 'flex',
+                  gap: '8px',
+                  marginTop: '10px',
+                  flexWrap: 'wrap'
+                }}>
+                  <button
+                    className="new-chat-button"
+                    onClick={() => void capturePhoto()}
+                  >
+                    Capture Photo
+                  </button>
+
+                  <button className="history-button" onClick={stopCamera}>
+                    Close Camera
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Selected image preview */}
+            {previewUrl && selectedImage && (
+              <div style={{
+                marginTop: '12px',
+                padding: '12px',
+                border: '1px solid #cbded2',
+                borderRadius: '12px'
+              }}>
+                <p><strong>Selected Image</strong></p>
+
+                <img
+                  src={previewUrl}
+                  alt="Selected image preview"
+                  style={{
+                    width: '100%',
+                    maxHeight: '220px',
+                    objectFit: 'contain',
+                    borderRadius: '10px'
+                  }}
+                />
+
+                <p style={{ fontSize: '12px' }}>
+                  {selectedImage.name} • {(selectedImage.size / 1024 / 1024).toFixed(2)} MB
+                </p>
+
+                <div style={{
+                  display: 'flex',
+                  gap: '8px',
+                  flexWrap: 'wrap'
+                }}>
+                  <button
+                    className="new-chat-button"
+                    onClick={() => void analyzeImage()}
+                    disabled={isImageLoading || isLoading}
+                  >
+                    {isImageLoading ? 'Analyzing...' : 'Analyze Image'}
+                  </button>
+
+                  <button
+                    className="history-button"
+                    onClick={() => {
+                      setSelectedImage(null)
+                      setPreviewUrl('')
+                    }}
+                    disabled={isImageLoading}
+                  >
+                    Remove Image
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {cameraError && (
+              <p role="alert" style={{
+                color: '#b42318',
+                fontSize: '13px',
+                marginTop: '8px'
+              }}>
+                {cameraError}
+              </p>
+            )}
+
+            {/* Hidden gallery input */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              onChange={handleImageSelect}
+              style={{ display: 'none' }}
+            />
+
             {editingId && (
               <div className="editing-note">
                 Editing message
+
                 <button onClick={() => {
                   setEditingId(null)
                   setInput('')
@@ -386,7 +743,74 @@ function App() {
               </div>
             )}
 
+            {/* Chat input with attachment menu */}
             <div className="chat-input">
+              <div style={{ position: 'relative', flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="history-button"
+                  onClick={() => setShowAttachmentMenu(value => !value)}
+                  disabled={isLoading || isImageLoading}
+                  aria-label="Open attachments"
+                  aria-expanded={showAttachmentMenu}
+                  style={{
+                    fontSize: '22px',
+                    minWidth: '42px',
+                    height: '42px',
+                    padding: '0'
+                  }}
+                >
+                  {showAttachmentMenu ? '×' : '+'}
+                </button>
+
+                {showAttachmentMenu && (
+                  <div style={{
+                    position: 'absolute',
+                    bottom: '52px',
+                    left: '0',
+                    width: '175px',
+                    background: '#ffffff',
+                    border: '1px solid #d5e5dc',
+                    borderRadius: '12px',
+                    padding: '8px',
+                    boxShadow: '0 5px 20px rgba(0,0,0,0.12)',
+                    zIndex: 30
+                  }}>
+                    <button
+                      type="button"
+                      className="history-button"
+                      style={{
+                        width: '100%',
+                        marginBottom: '6px',
+                        textAlign: 'left'
+                      }}
+                      onClick={() => {
+                        setShowAttachmentMenu(false)
+                        fileInputRef.current?.click()
+                      }}
+                    >
+                      ◫ Upload Image
+                    </button>
+
+                    <button
+                      type="button"
+                      className="history-button"
+                      style={{
+                        width: '100%',
+                        textAlign: 'left'
+                      }}
+                      onClick={() => {
+                        setShowAttachmentMenu(false)
+                        void startCamera()
+                      }}
+                      disabled={showCamera}
+                    >
+                      ◉ Open Camera
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <input
                 ref={inputRef}
                 value={input}
@@ -396,16 +820,21 @@ function App() {
                 }}
                 placeholder="Ask a skin-related question..."
                 aria-label="Type your message"
-                disabled={isLoading}
+                disabled={isLoading || isImageLoading}
               />
-              <button onClick={() => void sendMessage()} disabled={isLoading}>
+
+              <button
+                onClick={() => void sendMessage()}
+                disabled={isLoading || isImageLoading}
+              >
                 {isLoading ? 'Thinking...' : 'Send'}
               </button>
             </div>
 
             <p className="chat-disclaimer">
               DermaSense AI provides general educational information,
-              not diagnosis or medical treatment.
+              not diagnosis or medical treatment. Image analysis is
+              not a medical diagnosis.
             </p>
           </section>
         </aside>
