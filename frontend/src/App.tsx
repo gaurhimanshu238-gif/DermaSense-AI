@@ -7,8 +7,15 @@ type Message = { id: string; text: string; sender: Sender }
 type Conversation = { id: string; title: string; messages: Message[] }
 
 const STORAGE_KEY = 'dermasense_conversations'
-const API_URL = 'https://dermasense-ai-8zma.onrender.com/chat'
-const makeId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+const API_BASE_URL =
+  window.location.hostname === 'localhost' ||
+  window.location.hostname === '127.0.0.1'
+    ? 'http://127.0.0.1:8000'
+    : 'https://dermasense-ai-8zma.onrender.com'
+
+const makeId = () =>
+  `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
 function App() {
   const [conversations, setConversations] = useState<Conversation[]>(() => {
@@ -32,7 +39,7 @@ function App() {
 
   const activeConversation = useMemo(
     () => conversations.find(c => c.id === activeId) ?? null,
-    [conversations, activeId],
+    [conversations, activeId]
   )
 
   useEffect(() => {
@@ -47,8 +54,9 @@ function App() {
     const conversation: Conversation = {
       id: makeId(),
       title: 'New chat',
-      messages: [],
+      messages: []
     }
+
     setConversations(previous => [conversation, ...previous])
     setActiveId(conversation.id)
     setInput('')
@@ -78,8 +86,8 @@ function App() {
       : { id: makeId(), text, sender: 'user' }
 
     const history = baseMessages.map(message => ({
-      role: message.sender === 'ai' ? 'model' : 'user',
-      content: message.text,
+      role: message.sender === 'ai' ? 'assistant' : 'user',
+      content: message.text
     }))
 
     const conversation: Conversation = {
@@ -88,7 +96,7 @@ function App() {
         !current || !current.title || current.title === 'New chat'
           ? text.slice(0, 32)
           : current.title,
-      messages: [...baseMessages, userMessage],
+      messages: [...baseMessages, userMessage]
     }
 
     setConversations(previous => {
@@ -105,51 +113,56 @@ function App() {
     setIsLoading(true)
 
     try {
-      const response = await fetch(API_URL, {
+      const response = await fetch(`${API_BASE_URL}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: text,
-          history: history.slice(-10),
-        }),
+          history: history.slice(-10)
+        })
       })
 
+      const data = await response.json().catch(() => null)
+
       if (!response.ok) {
-        const errorData = await response.json().catch(() => null)
-        throw new Error(errorData?.detail || `Server error (${response.status})`)
+        throw new Error(
+          data?.detail || `Server error (${response.status})`
+        )
       }
 
-      const data: { reply?: string } = await response.json()
-      if (!data.reply) throw new Error('AI returned an empty response.')
+      if (!data?.reply) {
+        throw new Error('AI returned an empty response.')
+      }
 
       const aiMessage: Message = {
         id: makeId(),
         text: data.reply,
-        sender: 'ai',
+        sender: 'ai'
       }
 
       setConversations(previous =>
         previous.map(c =>
           c.id === conversationId
             ? { ...c, messages: [...baseMessages, userMessage, aiMessage] }
-            : c,
-        ),
+            : c
+        )
       )
     } catch (error) {
-      const detail = error instanceof Error ? error.message : 'Connection failed'
+      const detail =
+        error instanceof Error ? error.message : 'Connection failed'
 
       const errorMessage: Message = {
         id: makeId(),
-        text: `I couldn't connect to DermaSense AI: ${detail}. Please try again in a moment.`,
-        sender: 'ai',
+        text: `DermaSense AI: ${detail}. Please check your internet connection and backend service.`,
+        sender: 'ai'
       }
 
       setConversations(previous =>
         previous.map(c =>
           c.id === conversationId
             ? { ...c, messages: [...baseMessages, userMessage, errorMessage] }
-            : c,
-        ),
+            : c
+        )
       )
     } finally {
       setIsLoading(false)

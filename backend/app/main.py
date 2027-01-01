@@ -4,14 +4,18 @@ import asyncio
 import traceback
 import httpx
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+# Load environment variables from backend/.env
+load_dotenv()
+
 app = FastAPI(
     title="DermaSense AI",
     description="AI Skin Health Education Assistant",
-    version="3.2.0"
+    version="4.1.0"
 )
 
 app.add_middleware(
@@ -19,8 +23,11 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
         "https://gaurhimanshu238-gif.github.io"
     ],
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -30,6 +37,33 @@ app.add_middleware(
 class ChatRequest(BaseModel):
     message: str
     history: list[dict] = Field(default_factory=list)
+
+
+usage = {
+    "total_requests": 0,
+    "successful_requests": 0,
+    "failed_requests": 0,
+    "gemini_requests": 0,
+    "ollama_requests": 0,
+    "total_tokens": 0
+}
+
+usage_lock = asyncio.Lock()
+
+SYSTEM_PROMPT = """
+You are DermaSense AI, a helpful skin-health education assistant.
+
+Answer in the user's language, such as Hindi, Hinglish or English.
+
+Give clear, general educational information about skincare,
+ingredients, routines, hydration and sun protection.
+
+Do not diagnose diseases or prescribe medicines.
+For medical concerns, recommend consulting a qualified
+dermatologist.
+
+Never claim that you can replace a medical professional.
+"""
 
 
 @app.get("/")
@@ -42,16 +76,62 @@ def health():
     return {"status": "healthy"}
 
 
-@app.post("/chat")
-async def chat(request: ChatRequest):
+@app.get("/usage")
+async def get_usage():
+    async with usage_lock:
+        return {
+            "usage": usage,
+            "note": "Counters are in-memory and reset after server restart. Token usage is not a billing statement."
+        }
 
+
+async def record_usage(provider, tokens=0, success=True):
+    async with usage_lock:
+        usage["total_requests"] += 1
+
+        if success:
+            usage["successful_requests"] += 1
+        else:
+            usage["failed_requests"] += 1
+
+        if provider == "gemini":
+            usage["gemini_requests"] += 1
+
+        if provider == "ollama":
+            usage["ollama_requests"] += 1
+
+        usage["total_tokens"] += tokens
+
+
+def prepare_history(history):
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    for item in history[-10:]:
+        role = item.get("role")
+        content = item.get("content")
+
+        if not content:
+            content = item.get("text")
+            sender = item.get("sender")
+            role = "assistant" if sender == "ai" else "user"
+
+        if role == "model":
+            role = "assistant"
+
+        if content and role in ["user", "assistant"]:
+            messages.append({
+                "role": role,
+                "content": str(content)
+            })
+
+    return messages
+
+
+async def ask_gemini(client, request):
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="Gemini API key is not configured."
-        )
+        raise RuntimeError("Gemini API key is not configured.")
 
     contents = []
 
@@ -60,9 +140,11 @@ async def chat(request: ChatRequest):
         message_text = item.get("content")
 
         if not message_text:
-            sender = item.get("sender")
             message_text = item.get("text")
-            role = "model" if sender == "ai" else "user"
+            role = "model" if item.get("sender") == "ai" else "user"
+
+        if role == "assistant":
+            role = "model"
 
         if message_text and role in ["user", "model"]:
             contents.append({
@@ -82,17 +164,7 @@ async def chat(request: ChatRequest):
 
     payload = {
         "systemInstruction": {
-            "parts": [{
-                "text": (
-                    "You are DermaSense AI, a helpful skin-health "
-                    "education assistant. Answer in the user's language "
-                    "such as Hindi, Hinglish or English. Give clear, "
-                    "general educational information about skincare. "
-                    "Do not diagnose diseases or prescribe medicines. "
-                    "For medical concerns, recommend consulting a "
-                    "qualified dermatologist."
-                )
-            }]
+            "parts": [{"text": SYSTEM_PROMPT}]
         },
         "contents": contents,
         "generationConfig": {
@@ -101,114 +173,149 @@ async def chat(request: ChatRequest):
         }
     }
 
-    retryable_statuses = [429, 500, 502, 503, 504]
+    retryable = [429, 500, 502, 503, 504]
+
+    for attempt in range(3):
+        response = await client.post(
+            url,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key
+            },
+            json=payload
+        )
+
+        if response.status_code == 200:
+            data = response.json()
+            candidates = data.get("candidates", [])
+
+            if not candidates:
+                raise RuntimeError("Gemini returned no response.")
+
+            parts = candidates[0].get("content", {}).get("parts", [])
+            reply = "\n".join(
+                p.get("text", "") for p in parts if p.get("text")
+            )
+
+            if not reply:
+                raise RuntimeError("Gemini returned an empty response.")
+
+            tokens = data.get("usageMetadata", {}).get(
+                "totalTokenCount", 0
+            )
+
+            return reply, tokens
+
+        if response.status_code not in retryable:
+            raise RuntimeError(
+                f"Gemini returned HTTP {response.status_code}"
+            )
+
+        if attempt < 2:
+            await asyncio.sleep(2 ** (attempt + 1))
+
+    raise RuntimeError("Gemini is temporarily unavailable.")
+
+
+async def ask_ollama(client, request):
+    ollama_url = os.getenv("OLLAMA_BASE_URL")
+    ollama_model = os.getenv("OLLAMA_MODEL")
+
+    if not ollama_url or not ollama_model:
+        raise RuntimeError("Ollama backup is not configured.")
+
+    url = ollama_url.rstrip("/") + "/api/chat"
+
+    payload = {
+        "model": ollama_model,
+        "messages": prepare_history(request.history) + [{
+            "role": "user",
+            "content": request.message
+        }],
+        "stream": False,
+        "options": {
+            "temperature": 0.7,
+            "num_predict": 1024
+        }
+    }
+
+    response = await client.post(url, json=payload)
+    response.raise_for_status()
+
+    data = response.json()
+    reply = data.get("message", {}).get("content", "")
+
+    if not reply:
+        raise RuntimeError("Ollama returned an empty response.")
+
+    tokens = (
+        data.get("prompt_eval_count", 0)
+        + data.get("eval_count", 0)
+    )
+
+    return reply, tokens
+
+
+@app.post("/chat")
+async def chat(request: ChatRequest):
+
+    if not request.message.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a message."
+        )
+
+    provider = "none"
 
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=90.0) as client:
 
-            response = None
+            try:
+                print("Trying primary AI: Gemini")
 
-            for attempt in range(4):
+                reply, tokens = await ask_gemini(client, request)
+                provider = "gemini"
 
-                print(
-                    f"Gemini request attempt {attempt + 1}/4"
-                )
+            except Exception as gemini_error:
+                print("Gemini unavailable:", str(gemini_error))
+                print("Trying configured Ollama backup.")
 
-                response = await client.post(
-                    url,
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": api_key
-                    },
-                    json=payload
-                )
+                try:
+                    reply, tokens = await ask_ollama(client, request)
+                    provider = "ollama"
 
-                if response.status_code == 200:
-                    print("Gemini response successful.")
-                    break
+                except Exception as ollama_error:
+                    print("Ollama unavailable:", str(ollama_error))
 
-                print(
-                    f"Gemini error: HTTP {response.status_code}"
-                )
-                print("Gemini error details:", response.text[:2000])
-
-                if (
-                    response.status_code in retryable_statuses
-                    and attempt < 3
-                ):
-                    wait_time = 2 ** (attempt + 1)
-
-                    print(
-                        f"Temporary Gemini error. "
-                        f"Retrying after {wait_time} seconds."
-                    )
-
-                    await asyncio.sleep(wait_time)
-                    continue
-
-                if response.status_code in retryable_statuses:
                     raise HTTPException(
                         status_code=503,
                         detail=(
-                            "Gemini is temporarily busy. "
-                            "Please try again shortly."
+                            "Our AI assistant is temporarily unavailable. "
+                            "Please try again later."
                         )
                     )
 
-                raise HTTPException(
-                    status_code=502,
-                    detail="Gemini could not generate a response."
-                )
+        await record_usage(provider, tokens, True)
 
-            if response is None or response.status_code != 200:
-                raise HTTPException(
-                    status_code=503,
-                    detail="Gemini is temporarily unavailable."
-                )
-
-        data = response.json()
-
-        candidates = data.get("candidates", [])
-
-        if not candidates:
-            print("Gemini returned no candidates:", data)
-            raise HTTPException(
-                status_code=502,
-                detail="Gemini returned an empty response."
-            )
-
-        parts = candidates[0].get("content", {}).get("parts", [])
-
-        reply = "\n".join(
-            part.get("text", "")
-            for part in parts
-            if part.get("text")
-        )
-
-        if not reply:
-            raise HTTPException(
-                status_code=502,
-                detail="Gemini returned an empty response."
-            )
-
-        return {"reply": reply}
+        return {
+            "reply": reply,
+            "provider": provider
+        }
 
     except HTTPException:
+        await record_usage(provider, 0, False)
         raise
 
-    except httpx.TimeoutException:
-        print("Gemini request timed out.")
-        raise HTTPException(
-            status_code=504,
-            detail="Gemini response timed out. Please try again."
-        )
-
     except Exception as error:
-        print("ERROR TYPE:", type(error).__name__)
-        print("ERROR DETAILS:", repr(error))
+        print("ERROR:", repr(error))
         traceback.print_exc()
 
+        await record_usage(provider, 0, False)
+
         raise HTTPException(
-            status_code=500,
-            detail="AI assistant could not generate a response."
+            status_code=503,
+            detail=(
+                "Our AI assistant is temporarily unavailable. "
+                "Please try again later."
+            )
         )
