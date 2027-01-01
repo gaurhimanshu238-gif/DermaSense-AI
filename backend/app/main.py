@@ -1,5 +1,6 @@
 
 import os
+import asyncio
 import traceback
 import httpx
 
@@ -10,7 +11,7 @@ from pydantic import BaseModel, Field
 app = FastAPI(
     title="DermaSense AI",
     description="AI Skin Health Education Assistant",
-    version="3.0.0"
+    version="3.1.0"
 )
 
 app.add_middleware(
@@ -95,31 +96,61 @@ async def chat(request: ChatRequest):
         },
         "contents": contents,
         "generationConfig": {
+            "temperature": 0.7,
             "maxOutputTokens": 1024
         }
     }
 
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
-            response = await client.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": api_key
-                },
-                json=payload
-            )
 
-        if response.status_code != 200:
-            print(
-                "Gemini API error:",
-                response.status_code,
-                response.text
-            )
-            raise HTTPException(
-                status_code=502,
-                detail="Gemini could not generate a response."
-            )
+            response = None
+
+            # Retry temporary server errors up to 3 attempts.
+            for attempt in range(3):
+
+                response = await client.post(
+                    url,
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": api_key
+                    },
+                    json=payload
+                )
+
+                if response.status_code == 200:
+                    break
+
+                if response.status_code == 503 and attempt < 2:
+                    wait_time = 2 ** (attempt + 1)
+
+                    print(
+                        f"Gemini busy. Retry {attempt + 1}/2 "
+                        f"after {wait_time} seconds."
+                    )
+
+                    await asyncio.sleep(wait_time)
+                    continue
+
+                print(
+                    "Gemini API error:",
+                    response.status_code,
+                    response.text
+                )
+
+                if response.status_code == 503:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=(
+                            "Gemini is temporarily busy. "
+                            "Please try again shortly."
+                        )
+                    )
+
+                raise HTTPException(
+                    status_code=502,
+                    detail="Gemini could not generate a response."
+                )
 
         data = response.json()
 
