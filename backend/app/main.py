@@ -125,9 +125,12 @@ async def chat(request: ChatRequest):
     except HTTPException:
         raise
 
-    except Exception as error:
-        print("Backend error:", str(error))
-        raise HTTPException(
-            status_code=500,
-            detail="AI assistant could not generate a response."
-        )
+except Exception as error:
+    import traceback
+    print("ERROR TYPE:", type(error).__name__)
+    print("ERROR DETAILS:", repr(error))
+    traceback.print_exc()
+    raise HTTPException(
+        status_code=500,
+        detail="AI assistant could not generate a response."
+    )
