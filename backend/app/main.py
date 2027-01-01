@@ -1,5 +1,6 @@
 
 import os
+import traceback
 import httpx
 
 from fastapi import FastAPI, HTTPException
@@ -94,7 +95,6 @@ async def chat(request: ChatRequest):
         },
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.7,
             "maxOutputTokens": 1024
         }
     }
@@ -111,26 +111,43 @@ async def chat(request: ChatRequest):
             )
 
         if response.status_code != 200:
-            print("Gemini API error:", response.status_code, response.text)
+            print(
+                "Gemini API error:",
+                response.status_code,
+                response.text
+            )
             raise HTTPException(
                 status_code=502,
                 detail="Gemini could not generate a response."
             )
 
         data = response.json()
-        reply = data["candidates"][0]["content"]["parts"][0]["text"]
+
+        reply = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text")
+        )
+
+        if not reply:
+            print("Unexpected Gemini response:", data)
+            raise HTTPException(
+                status_code=502,
+                detail="Gemini returned an empty response."
+            )
 
         return {"reply": reply}
 
     except HTTPException:
         raise
 
-except Exception as error:
-    import traceback
-    print("ERROR TYPE:", type(error).__name__)
-    print("ERROR DETAILS:", repr(error))
-    traceback.print_exc()
-    raise HTTPException(
-        status_code=500,
-        detail="AI assistant could not generate a response."
-    )
+    except Exception as error:
+        print("ERROR TYPE:", type(error).__name__)
+        print("ERROR DETAILS:", repr(error))
+        traceback.print_exc()
+
+        raise HTTPException(
+            status_code=500,
+            detail="AI assistant could not generate a response."
+        )
