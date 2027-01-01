@@ -5,6 +5,7 @@ import './App.css'
 type Sender = 'user' | 'ai'
 type Message = { id: string; text: string; sender: Sender }
 type Conversation = { id: string; title: string; messages: Message[] }
+type CameraFacingMode = 'user' | 'environment'
 
 const STORAGE_KEY = 'dermasense_conversations'
 
@@ -42,6 +43,11 @@ function App() {
   const [cameraError, setCameraError] = useState('')
   const [showAttachmentMenu, setShowAttachmentMenu] = useState(false)
 
+  // Front / back camera selection
+  const [cameraFacingMode, setCameraFacingMode] =
+    useState<CameraFacingMode>('environment')
+  const [isSwitchingCamera, setIsSwitchingCamera] = useState(false)
+
   const inputRef = useRef<HTMLInputElement>(null)
   const messageEndRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -61,6 +67,7 @@ function App() {
     messageEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [activeConversation?.messages, isLoading, isImageLoading])
 
+  // Attach the current camera stream to the video preview.
   useEffect(() => {
     if (showCamera && videoRef.current && cameraStreamRef.current) {
       videoRef.current.srcObject = cameraStreamRef.current
@@ -68,7 +75,7 @@ function App() {
         setCameraError('Unable to start camera preview.')
       })
     }
-  }, [showCamera])
+  }, [showCamera, cameraFacingMode])
 
   useEffect(() => {
     return () => {
@@ -101,13 +108,17 @@ function App() {
     cameraStreamRef.current?.getTracks().forEach(track => track.stop())
     cameraStreamRef.current = null
     setShowCamera(false)
+    setIsSwitchingCamera(false)
   }
 
+  // Start the selected front or back camera.
   const startCamera = async () => {
     setCameraError('')
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Camera is not supported or this page is not using HTTPS.')
+      setCameraError(
+        'Camera is not supported or this page is not using HTTPS.'
+      )
       return
     }
 
@@ -115,7 +126,9 @@ function App() {
       stopCamera()
 
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
+        video: {
+          facingMode: { ideal: cameraFacingMode }
+        },
         audio: false
       })
 
@@ -125,6 +138,53 @@ function App() {
       setCameraError(
         'Camera permission was denied or the camera is unavailable. Please check browser permissions.'
       )
+    }
+  }
+
+  // Switch between front and back cameras.
+  const flipCamera = async () => {
+    if (!navigator.mediaDevices?.getUserMedia || isSwitchingCamera) return
+
+    const nextFacingMode: CameraFacingMode =
+      cameraFacingMode === 'environment' ? 'user' : 'environment'
+
+    setCameraError('')
+    setIsSwitchingCamera(true)
+
+    try {
+      // Stop the currently active camera before opening the other one.
+      cameraStreamRef.current?.getTracks().forEach(track => track.stop())
+      cameraStreamRef.current = null
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: nextFacingMode }
+        },
+        audio: false
+      })
+
+      cameraStreamRef.current = stream
+      setCameraFacingMode(nextFacingMode)
+    } catch {
+      setCameraError(
+        'Unable to switch camera. The selected camera may not be available or permission may be blocked.'
+      )
+
+      // Try to restore the previous camera.
+      try {
+        const fallbackStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: cameraFacingMode }
+          },
+          audio: false
+        })
+
+        cameraStreamRef.current = fallbackStream
+      } catch {
+        setShowCamera(false)
+      }
+    } finally {
+      setIsSwitchingCamera(false)
     }
   }
 
@@ -615,7 +675,7 @@ function App() {
               )}
             </div>
 
-            {/* Camera preview */}
+            {/* Camera preview with front/back switch */}
             {showCamera && (
               <div style={{
                 marginTop: '12px',
@@ -623,7 +683,28 @@ function App() {
                 border: '1px solid #cbded2',
                 borderRadius: '12px'
               }}>
-                <p><strong>Camera Preview</strong></p>
+                <div style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '8px',
+                  marginBottom: '10px',
+                  flexWrap: 'wrap'
+                }}>
+                  <strong>Camera Preview</strong>
+
+                  <span style={{
+                    fontSize: '12px',
+                    color: '#26734d',
+                    background: '#eaf5ee',
+                    padding: '5px 9px',
+                    borderRadius: '20px'
+                  }}>
+                    {cameraFacingMode === 'environment'
+                      ? 'Back Camera'
+                      : 'Front Camera'}
+                  </span>
+                </div>
 
                 <video
                   ref={videoRef}
@@ -648,8 +729,20 @@ function App() {
                   <button
                     className="new-chat-button"
                     onClick={() => void capturePhoto()}
+                    disabled={isSwitchingCamera}
                   >
                     Capture Photo
+                  </button>
+
+                  <button
+                    className="history-button"
+                    onClick={() => void flipCamera()}
+                    disabled={isSwitchingCamera}
+                    aria-label="Switch between front and back camera"
+                  >
+                    {isSwitchingCamera
+                      ? 'Switching...'
+                      : '↻ Flip Camera'}
                   </button>
 
                   <button className="history-button" onClick={stopCamera}>
