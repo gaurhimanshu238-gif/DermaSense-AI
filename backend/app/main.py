@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 app = FastAPI(
     title="DermaSense AI",
     description="AI Skin Health Education Assistant",
-    version="3.1.0"
+    version="3.2.0"
 )
 
 app.add_middleware(
@@ -57,17 +57,17 @@ async def chat(request: ChatRequest):
 
     for item in request.history[-10:]:
         role = item.get("role")
-        text = item.get("content")
+        message_text = item.get("content")
 
-        if not text:
+        if not message_text:
             sender = item.get("sender")
-            text = item.get("text")
+            message_text = item.get("text")
             role = "model" if sender == "ai" else "user"
 
-        if text and role in ["user", "model"]:
+        if message_text and role in ["user", "model"]:
             contents.append({
                 "role": role,
-                "parts": [{"text": str(text)}]
+                "parts": [{"text": str(message_text)}]
             })
 
     contents.append({
@@ -101,13 +101,18 @@ async def chat(request: ChatRequest):
         }
     }
 
+    retryable_statuses = [429, 500, 502, 503, 504]
+
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
 
             response = None
 
-            # Retry temporary server errors up to 3 attempts.
-            for attempt in range(3):
+            for attempt in range(4):
+
+                print(
+                    f"Gemini request attempt {attempt + 1}/4"
+                )
 
                 response = await client.post(
                     url,
@@ -119,26 +124,29 @@ async def chat(request: ChatRequest):
                 )
 
                 if response.status_code == 200:
+                    print("Gemini response successful.")
                     break
 
-                if response.status_code == 503 and attempt < 2:
+                print(
+                    f"Gemini error: HTTP {response.status_code}"
+                )
+                print("Gemini error details:", response.text[:2000])
+
+                if (
+                    response.status_code in retryable_statuses
+                    and attempt < 3
+                ):
                     wait_time = 2 ** (attempt + 1)
 
                     print(
-                        f"Gemini busy. Retry {attempt + 1}/2 "
-                        f"after {wait_time} seconds."
+                        f"Temporary Gemini error. "
+                        f"Retrying after {wait_time} seconds."
                     )
 
                     await asyncio.sleep(wait_time)
                     continue
 
-                print(
-                    "Gemini API error:",
-                    response.status_code,
-                    response.text
-                )
-
-                if response.status_code == 503:
+                if response.status_code in retryable_statuses:
                     raise HTTPException(
                         status_code=503,
                         detail=(
@@ -152,17 +160,32 @@ async def chat(request: ChatRequest):
                     detail="Gemini could not generate a response."
                 )
 
+            if response is None or response.status_code != 200:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Gemini is temporarily unavailable."
+                )
+
         data = response.json()
 
-        reply = (
-            data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text")
+        candidates = data.get("candidates", [])
+
+        if not candidates:
+            print("Gemini returned no candidates:", data)
+            raise HTTPException(
+                status_code=502,
+                detail="Gemini returned an empty response."
+            )
+
+        parts = candidates[0].get("content", {}).get("parts", [])
+
+        reply = "\n".join(
+            part.get("text", "")
+            for part in parts
+            if part.get("text")
         )
 
         if not reply:
-            print("Unexpected Gemini response:", data)
             raise HTTPException(
                 status_code=502,
                 detail="Gemini returned an empty response."
@@ -172,6 +195,13 @@ async def chat(request: ChatRequest):
 
     except HTTPException:
         raise
+
+    except httpx.TimeoutException:
+        print("Gemini request timed out.")
+        raise HTTPException(
+            status_code=504,
+            detail="Gemini response timed out. Please try again."
+        )
 
     except Exception as error:
         print("ERROR TYPE:", type(error).__name__)
