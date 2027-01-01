@@ -7,6 +7,7 @@ type Message = { id: string; text: string; sender: Sender }
 type Conversation = { id: string; title: string; messages: Message[] }
 
 const STORAGE_KEY = 'dermasense_conversations'
+const API_URL = 'https://dermasense-ai-8zma.onrender.com/chat'
 const makeId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
 function App() {
@@ -77,7 +78,7 @@ function App() {
       : { id: makeId(), text, sender: 'user' }
 
     const history = baseMessages.map(message => ({
-      role: message.sender === 'ai' ? 'assistant' : 'user',
+      role: message.sender === 'ai' ? 'model' : 'user',
       content: message.text,
     }))
 
@@ -104,7 +105,7 @@ function App() {
     setIsLoading(true)
 
     try {
-      const response = await fetch('http://127.0.0.1:8000/chat', {
+      const response = await fetch(API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -136,9 +137,10 @@ function App() {
       )
     } catch (error) {
       const detail = error instanceof Error ? error.message : 'Connection failed'
+
       const errorMessage: Message = {
         id: makeId(),
-        text: `I couldn't connect to the local AI service: ${detail}. Please check that FastAPI and Ollama are running.`,
+        text: `I couldn't connect to DermaSense AI: ${detail}. Please try again in a moment.`,
         sender: 'ai',
       }
 
